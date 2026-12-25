@@ -6,7 +6,7 @@ class VipEditor < Formula
   # EXPLICITLY SET THE VERSION HERE SO HOMEBREW STOPS COMPLAINING
   version "3.0.0"
   
-  sha256 "6c9e444c359953397b495a47117f114d1a7cabc2334d5613f1cf30ffe74110e2"
+  sha256 "f544347997952bdc660a88249bfdd94f1e5c6c2e103860a8fdcd517db6607f81"
   license "BSD-3-Clause"
 
   depends_on "python@3"
