@@ -1,411 +1,1368 @@
-#!/usr/bin/env python3 
+#!/usr/bin/env python3
+"""VIP Editor 3.0.0 — a safer single-buffer terminal text editor.
+
+Run: python3 VIP.py [FILE]
+Only the Python standard library is required.
+"""
+from __future__ import annotations
+
+import argparse
 import curses
+import hashlib
+import locale
 import os
-import copy
 import re
+import signal
+import stat
+import sys
+import tempfile
+import time
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
 
-MENU = " ^W Write  ^E Insert  ^Q Quit  ^Y Commit  ^X Save&Exit Wr  ^B Save&Exit Ins  ^T Esc Ins  ^G Save&Exit All  ^F Find  ^Z Undo "
+VERSION = "3.0.0"
+TAB_SIZE = 4
+MIN_HEIGHT, MIN_WIDTH = 3, 20
+AUTOSAVE_SECONDS = 2.0
+MAX_UNDO = 1000
+MENU = "^S Save  ^Q Quit  ^F Find  ^Z Undo  ^R Redo  Arrows Move  Tab Insert"
+KEYWORDS = set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split())
 
-SYNTAX_RULES = [
-    (r'\b(def|class|return|if|elif|else|for|while|break|continue|import|from|as|in|is|not|and|or|try|except|raise|with|pass|lambda|None|True|False)\b', 3),
-    (r'(\d+)', 4),
-    (r'(\".*?\"|\'.*?\')', 5),
-    (r'(#.*$)', 6),
-]
 
-class Buffer:
-    def __init__(self, path=None, lines=None, cx=0, cy=0, scroll=0, hscroll=0):
-        self.path = path
-        self.lines = lines if lines else [""]
-        self.cx = cx
-        self.cy = cy
-        self.scroll = scroll
-        self.hscroll = hscroll
+class EditorError(Exception):
+    pass
+
+
+@dataclass
+class Snapshot:
+    lines: list[str]
+    seps: list[str]
+    final_newline: bool
+    x: int
+    y: int
+
+
+@dataclass
+class Document:
+    path: str
+    lines: list[str]
+    seps: list[str]
+    encoding: str = "utf-8"
+    bom: bytes = b""
+    final_newline: bool = False
+    mode: Optional[int] = None
+    original: Optional[bytes] = None
+    original_stat: Optional[tuple[int, int, int, int]] = None
+    x: int = 0
+    y: int = 0
+    preferred_sep: str = "\n"
+    modified: bool = False
+    binary: bool = False
+
+    @staticmethod
+    def _stat_signature(st: os.stat_result):
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
     @classmethod
-    def from_file(cls, path):
-        if os.path.exists(path):
-            lines = []
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    lines.append(line.rstrip("\r\n"))
-            return cls(path, lines if lines else [""])
-        return cls(path, [""])
+    def load(cls, path: str) -> "Document":
+        try:
+            st = os.stat(path, follow_symlinks=True)
+            if not stat.S_ISREG(st.st_mode):
+                raise EditorError(
+                    f"Not a regular file (pipes/devices are not supported): {path}"
+                )
+            with open(path, "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            return cls(path, [""], [], original=None)
+        except OSError as exc:
+            raise EditorError(f"Cannot read {path}: {exc}") from exc
 
-    def text(self):
-        return "\n".join(self.lines)
+        bom, payload, enc = b"", raw, "utf-8"
 
-    def insert(self, ch):
-        line = self.lines[self.cy]
-        self.lines[self.cy] = line[:self.cx] + ch + line[self.cx:]
-        self.cx += 1
+        # UTF-32 BOMs must be checked before UTF-16.
+        if raw.startswith(b"\xff\xfe\x00\x00"):
+            bom, payload, enc = raw[:4], raw[4:], "utf-32-le"
+        elif raw.startswith(b"\x00\x00\xfe\xff"):
+            bom, payload, enc = raw[:4], raw[4:], "utf-32-be"
+        elif raw.startswith(b"\xef\xbb\xbf"):
+            bom, payload, enc = raw[:3], raw[3:], "utf-8"
+        elif raw.startswith(b"\xff\xfe"):
+            bom, payload, enc = raw[:2], raw[2:], "utf-16-le"
+        elif raw.startswith(b"\xfe\xff"):
+            bom, payload, enc = raw[:2], raw[2:], "utf-16-be"
+        else:
+            if b"\x00" in raw:
+                raise EditorError(
+                    "This appears to be a binary file; refusing to edit it as text."
+                )
+            try:
+                payload.decode("utf-8")
+            except UnicodeDecodeError:
+                enc = "latin-1"
 
-    def newline(self):
-        line = self.lines[self.cy]
-        left = line[:self.cx]
-        right = line[self.cx:]
-        
-        match = re.match(r'^(\s*)', left)
-        indent = match.group(1) if match else ""
-        
-        self.lines[self.cy] = left
-        self.lines.insert(self.cy + 1, indent + right)
-        self.cy += 1
-        self.cx = len(indent)
+        try:
+            text = payload.decode(enc)
+        except UnicodeDecodeError as exc:
+            raise EditorError(
+                f"Cannot decode {path} ({enc}): {exc}"
+            ) from exc
+
+        parts = re.split(r"(\r\n|\n|\r)", text)
+        lines, seps = [], []
+
+        for i in range(0, len(parts), 2):
+            lines.append(parts[i])
+            if i + 1 < len(parts):
+                seps.append(parts[i + 1])
+
+        final = bool(seps and len(lines) == len(seps))
+
+        if final:
+            lines.pop()
+
+        if not lines:
+            lines = [""]
+
+        counts = {
+            s: seps.count(s)
+            for s in ("\n", "\r\n", "\r")
+        }
+
+        preferred = max(counts, key=counts.get) if seps else "\n"
+
+        return cls(
+            path,
+            lines,
+            seps,
+            enc,
+            bom,
+            final,
+            stat.S_IMODE(st.st_mode),
+            raw,
+            cls._stat_signature(st),
+            preferred_sep=preferred,
+        )
+
+    def snapshot(self) -> Snapshot:
+        return Snapshot(
+            self.lines.copy(),
+            self.seps.copy(),
+            self.final_newline,
+            self.x,
+            self.y,
+        )
+
+    def restore(self, s: Snapshot):
+        self.lines = s.lines.copy()
+        self.seps = s.seps.copy()
+        self.final_newline = s.final_newline
+        self.x, self.y = s.x, s.y
+        self.clamp()
+        self.modified = True
+
+    def clamp(self):
+        if not self.lines:
+            self.lines = [""]
+
+        self.y = max(0, min(self.y, len(self.lines) - 1))
+        self.x = max(0, min(self.x, len(self.lines[self.y])))
+
+    def serialized_text(self) -> str:
+        out = []
+
+        for i, line in enumerate(self.lines):
+            out.append(line)
+
+            if i < len(self.lines) - 1:
+                out.append(
+                    self.seps[i]
+                    if i < len(self.seps)
+                    else self.preferred_sep
+                )
+
+        if self.final_newline:
+            out.append(
+                self.seps[-1]
+                if len(self.seps) >= len(self.lines)
+                else self.preferred_sep
+            )
+
+        return "".join(out)
+
+    def serialized(self) -> bytes:
+        return self.bom + self.serialized_text().encode(self.encoding)
+
+    def insert(self, text: str) -> bool:
+        if not text:
+            return False
+
+        # Pasted text is inserted as a block.
+        # No automatic indentation is applied.
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+        before = self.lines[self.y][:self.x]
+        after = self.lines[self.y][self.x:]
+
+        chunks = text.split("\n")
+
+        if len(chunks) == 1:
+            self.lines[self.y] = before + text + after
+            self.x += len(text)
+        else:
+            replacement = (
+                [before + chunks[0]]
+                + chunks[1:-1]
+                + [chunks[-1] + after]
+            )
+
+            self.lines[self.y:self.y + 1] = replacement
+
+            self.seps[self.y:self.y] = (
+                [self.preferred_sep] * (len(replacement) - 1)
+            )
+
+            self.y += len(replacement) - 1
+            self.x = len(chunks[-1])
+
+        self.modified = True
+        return True
+
+    def insert_newline(self):
+        line = self.lines[self.y]
+
+        left, right = line[:self.x], line[self.x:]
+
+        indent = re.match(r"[ \t]*", left).group(0)
+
+        self.lines[self.y:self.y + 1] = [
+            left,
+            (indent + right) if right.strip() else right,
+        ]
+
+        self.seps.insert(self.y, self.preferred_sep)
+
+        self.y += 1
+        self.x = len(indent) if right.strip() else 0
+
+        self.modified = True
+
+    @staticmethod
+    def prev_grapheme(s: str, i: int) -> int:
+        if i <= 0:
+            return 0
+
+        i -= 1
+
+        while i > 0 and (
+            unicodedata.combining(s[i])
+            or s[i] == "\u200d"
+            or s[i - 1] == "\u200d"
+            or 0xFE00 <= ord(s[i]) <= 0xFE0F
+            or 0x1F3FB <= ord(s[i]) <= 0x1F3FF
+        ):
+            i -= 1
+
+        return i
+
+    @staticmethod
+    def next_grapheme(s: str, i: int) -> int:
+        if i >= len(s):
+            return len(s)
+
+        i += 1
+
+        while i < len(s) and (
+            unicodedata.combining(s[i])
+            or s[i] == "\u200d"
+            or s[i - 1] == "\u200d"
+            or 0xFE00 <= ord(s[i]) <= 0xFE0F
+            or 0x1F3FB <= ord(s[i]) <= 0x1F3FF
+        ):
+            i += 1
+
+        return i
 
     def backspace(self):
-        if self.cx > 0:
-            line = self.lines[self.cy]
-            self.lines[self.cy] = line[:self.cx - 1] + line[self.cx:]
-            self.cx -= 1
-        elif self.cy > 0:
-            prev = self.lines[self.cy - 1]
-            current = self.lines[self.cy]
-            self.cx = len(prev)
-            self.lines[self.cy - 1] = prev + current
-            del self.lines[self.cy]
-            self.cy -= 1
+        if self.x:
+            line = self.lines[self.y]
+            start = self.prev_grapheme(line, self.x)
 
-    def left(self):
-        if self.cx > 0:
-            self.cx -= 1
-        elif self.cy > 0:
-            self.cy -= 1
-            self.cx = len(self.lines[self.cy])
+            self.lines[self.y] = (
+                line[:start] + line[self.x:]
+            )
 
-    def right(self):
-        if self.cx < len(self.lines[self.cy]):
-            self.cx += 1
-        elif self.cy < len(self.lines) - 1:
-            self.cy += 1
-            self.cx = 0
+            self.x = start
 
-    def up(self):
-        if self.cy > 0:
-            self.cy -= 1
-            self.cx = min(self.cx, len(self.lines[self.cy]))
+        elif self.y:
+            prev = self.lines[self.y - 1]
 
-    def down(self):
-        if self.cy < len(self.lines) - 1:
-            self.cy += 1
-            self.cx = min(self.cx, len(self.lines[self.cy]))
+            self.x = len(prev)
+            self.lines[self.y - 1] = prev + self.lines[self.y]
 
-    def home(self):
-        self.cx = 0
+            del self.lines[self.y]
+            del self.seps[self.y - 1]
 
-    def end(self):
-        self.cx = len(self.lines[self.cy])
+            self.y -= 1
 
-    def adjust_scroll(self, height, width):
-        if self.cy < self.scroll:
-            self.scroll = self.cy
-        elif self.cy >= self.scroll + height:
-            self.scroll = self.cy - height + 1
+        else:
+            return False
 
-        if self.cx < self.hscroll:
-            self.hscroll = self.cx
-        elif self.cx >= self.hscroll + width:
-            self.hscroll = self.cx - width + 1
+        self.modified = True
+        return True
 
-def save_chunked(path, buffer):
-    with open(path, "w", encoding="utf-8") as f:
-        for line in buffer.lines:
-            f.write(line + "\n")
+    def delete(self):
+        line = self.lines[self.y]
 
-def resolve_path(inp):
-    home = os.path.expanduser("~")
-    return os.path.abspath(os.path.join(home, inp.strip()))
+        if self.x < len(line):
+            end = self.next_grapheme(line, self.x)
 
-def safe_addstr(stdscr, y, x, text, attr=0):
-    h, w = stdscr.getmaxyx()
-    if y < 0 or y >= h or x < 0 or x >= w:
-        return
-    available = max(0, w - x)
-    if available <= 0:
-        return
+            self.lines[self.y] = (
+                line[:self.x] + line[end:]
+            )
+
+        elif self.y < len(self.lines) - 1:
+            self.lines[self.y] += self.lines.pop(self.y + 1)
+            del self.seps[self.y]
+
+        else:
+            return False
+
+        self.modified = True
+        return True
+
+    def move(self, dx=0, dy=0, preferred_col=None):
+        if dx < 0:
+            if self.x:
+                self.x = self.prev_grapheme(
+                    self.lines[self.y], self.x
+                )
+            elif self.y:
+                self.y -= 1
+                self.x = len(self.lines[self.y])
+
+        elif dx > 0:
+            if self.x < len(self.lines[self.y]):
+                self.x = self.next_grapheme(
+                    self.lines[self.y], self.x
+                )
+            elif self.y < len(self.lines) - 1:
+                self.y += 1
+                self.x = 0
+
+        if dy:
+            target = max(
+                0,
+                min(len(self.lines) - 1, self.y + dy),
+            )
+
+            col = self.x if preferred_col is None else preferred_col
+
+            self.y = target
+            self.x = min(col, len(self.lines[target]))
+
+    def save(self, force=False):
+        target = os.path.abspath(self.path)
+        data = self.serialized()
+
+        try:
+            try:
+                st = os.stat(target, follow_symlinks=True)
+            except FileNotFoundError:
+                st = None
+
+            if st is not None:
+                if not stat.S_ISREG(st.st_mode):
+                    raise EditorError(
+                        "Refusing to overwrite a non-regular file."
+                    )
+
+                if not force:
+                    current = Path(target).read_bytes()
+
+                    if self.original is None or current != self.original:
+                        raise EditorError(
+                            "File changed on disk since opening. "
+                            "Save cancelled; reload or use forced save."
+                        )
+
+                    if self.mode is not None and not (
+                        self.mode & (
+                            stat.S_IWUSR
+                            | stat.S_IWGRP
+                            | stat.S_IWOTH
+                        )
+                    ):
+                        raise EditorError(
+                            "File is read-only. Change permissions "
+                            "or explicitly force the save."
+                        )
+
+                # In-place writing preserves the inode, hard links,
+                # ownership and existing extended attributes.
+                with open(target, "r+b") as f:
+                    f.seek(0)
+                    f.write(data)
+                    f.truncate()
+                    f.flush()
+                    os.fsync(f.fileno())
+
+            else:
+                parent = os.path.dirname(target) or "."
+
+                fd, tmp = tempfile.mkstemp(
+                    prefix=".vip-",
+                    dir=parent,
+                )
+
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(data)
+                        f.flush()
+                        os.fsync(f.fileno())
+
+                    os.replace(tmp, target)
+
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+
+            st2 = os.stat(target)
+
+            self.original = data
+            self.original_stat = self._stat_signature(st2)
+            self.mode = stat.S_IMODE(st2.st_mode)
+            self.path = target
+            self.modified = False
+
+        except EditorError:
+            raise
+
+        except OSError as exc:
+            raise EditorError(
+                f"Cannot save {target}: {exc}"
+            ) from exc
+
+
+class History:
+    """Bounded patch history."""
+
+    def __init__(self, initial: Snapshot):
+        self.undo_stack = []
+        self.redo_stack = []
+        self.last = initial
+
+    @staticmethod
+    def _delta(old: Snapshot, new: Snapshot):
+        prefix = 0
+
+        limit = min(len(old.lines), len(new.lines))
+
+        while (
+            prefix < limit
+            and old.lines[prefix] == new.lines[prefix]
+        ):
+            prefix += 1
+
+        suffix = 0
+
+        while (
+            suffix < len(old.lines) - prefix
+            and suffix < len(new.lines) - prefix
+            and old.lines[-1 - suffix] == new.lines[-1 - suffix]
+        ):
+            suffix += 1
+
+        oe = len(old.lines) - suffix
+        ne = len(new.lines) - suffix
+
+        old_seps = old.seps[prefix:max(prefix, oe - 1)]
+        new_seps = new.seps[prefix:max(prefix, ne - 1)]
+
+        return (
+            prefix,
+            old.lines[prefix:oe],
+            new.lines[prefix:ne],
+            old_seps,
+            new_seps,
+            (old.final_newline, old.x, old.y),
+            (new.final_newline, new.x, new.y),
+        )
+
+    @staticmethod
+    def _apply(base: Snapshot, delta, forward: bool) -> Snapshot:
+        (
+            pos,
+            old_lines,
+            new_lines,
+            old_seps,
+            new_seps,
+            old_meta,
+            new_meta,
+        ) = delta
+
+        remove_lines, add_lines = (
+            (old_lines, new_lines)
+            if forward
+            else (new_lines, old_lines)
+        )
+
+        remove_seps, add_seps = (
+            (old_seps, new_seps)
+            if forward
+            else (new_seps, old_seps)
+        )
+
+        lines = base.lines.copy()
+        seps = base.seps.copy()
+
+        lines[pos:pos + len(remove_lines)] = add_lines
+        seps[pos:pos + len(remove_seps)] = add_seps
+
+        meta = new_meta if forward else old_meta
+
+        return Snapshot(
+            lines,
+            seps,
+            meta[0],
+            meta[1],
+            meta[2],
+        )
+
+    def record(self, state: Snapshot):
+        self.undo_stack.append(
+            self._delta(self.last, state)
+        )
+
+        if len(self.undo_stack) > MAX_UNDO:
+            del self.undo_stack[0]
+
+        self.redo_stack.clear()
+        self.last = state
+
+    def undo(self, current: Snapshot):
+        if not self.undo_stack:
+            return None
+
+        delta = self.undo_stack.pop()
+
+        state = self._apply(
+            self.last,
+            delta,
+            False,
+        )
+
+        self.redo_stack.append(delta)
+        self.last = state
+
+        return state
+
+    def redo(self, current: Snapshot):
+        if not self.redo_stack:
+            return None
+
+        delta = self.redo_stack.pop()
+
+        state = self._apply(
+            self.last,
+            delta,
+            True,
+        )
+
+        self.undo_stack.append(delta)
+        self.last = state
+
+        return state
+
+
+def char_width(ch: str) -> int:
+    cat = unicodedata.category(ch)
+
+    if unicodedata.combining(ch) or cat in (
+        "Cc", "Cf", "Mn", "Me"
+    ):
+        return 0
+
+    return (
+        2
+        if unicodedata.east_asian_width(ch) in ("W", "F")
+        else 1
+    )
+
+
+def visual_column(text: str, tab_size=TAB_SIZE, start_col=0) -> int:
+    col = start_col
+
+    for ch in text:
+        col += (
+            tab_size - col % tab_size
+            if ch == "\t"
+            else char_width(ch)
+        )
+
+    return col
+
+
+def expand_tabs(text: str, start_col=0) -> str:
+    out = []
+    col = start_col
+
+    for ch in text:
+        if ch == "\t":
+            n = TAB_SIZE - col % TAB_SIZE
+            out.append(" " * n)
+            col += n
+        else:
+            out.append(ch)
+            col += char_width(ch)
+
+    return "".join(out)
+
+
+def display_safe(s: str) -> str:
+    out = []
+
+    for ch in s:
+        if unicodedata.category(ch) == "Cc":
+            out.append("�")
+        else:
+            out.append(ch)
+
+    return "".join(out)
+
+
+def syntax_runs(line: str):
+    import io
+    import tokenize
+
+    spans = []
+
     try:
-        stdscr.addstr(y, x, text[:available], attr)
-    except:
+        for tok in tokenize.generate_tokens(
+            io.StringIO(line + "\n").readline
+        ):
+            kind, value, start, end, _ = tok
+            color = 0
+
+            if kind == tokenize.NAME and value in KEYWORDS:
+                color = curses.color_pair(3)
+            elif kind == tokenize.NUMBER:
+                color = curses.color_pair(4)
+            elif kind == tokenize.STRING:
+                color = curses.color_pair(5)
+            elif kind == tokenize.COMMENT:
+                color = curses.color_pair(6)
+
+            if color:
+                spans.append(
+                    (start[1], end[1], color)
+                )
+
+    except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
 
-def draw_highlighted_line(stdscr, y, start_x, line, hscroll, max_w, highlight_enabled):
-    visible_line = line[hscroll:]
-    if not visible_line:
-        return
-    if not highlight_enabled:
-        safe_addstr(stdscr, y, start_x, visible_line)
-        return
+    return spans
 
-    tokens = [(len(visible_line), 0)]
-    for pattern, color_idx in SYNTAX_RULES:
-        for match in re.finditer(pattern, line):
-            start, end = match.start(), match.end()
-            v_start = max(0, start - hscroll)
-            v_end = max(0, end - hscroll)
-            if v_start >= len(visible_line) or v_start == v_end:
-                continue
-            
-            new_tokens = []
-            for t_len, t_attr in tokens:
-                t_str = visible_line[len(visible_line)-t_len:] if t_len > 0 else ""
-                curr_start_idx = len(visible_line) - t_len
-                curr_end_idx = curr_start_idx + t_len
-                
-                if v_end <= curr_start_idx or v_start >= curr_end_idx:
-                    new_tokens.append((t_len, t_attr))
-                    continue
-                
-                overlap_start = max(v_start, curr_start_idx)
-                overlap_end = min(v_end, curr_end_idx)
-                
-                if overlap_start > curr_start_idx:
-                    new_tokens.append((overlap_start - curr_start_idx, t_attr))
-                new_tokens.append((overlap_end - overlap_start, curses.color_pair(color_idx)))
-                if overlap_end < curr_end_idx:
-                    new_tokens.append((curr_end_idx - overlap_end, t_attr))
-            tokens = new_tokens
 
-    curr_x = start_x
-    accumulated_len = 0
-    for t_len, t_attr in tokens:
-        if curr_x - start_x >= max_w:
+def safe_addstr(win, y, x, text, attr=0):
+    h, w = win.getmaxyx()
+
+    if 0 <= y < h and 0 <= x < w and text:
+        try:
+            win.addnstr(
+                y,
+                x,
+                text,
+                max(0, w - x),
+                attr,
+            )
+        except curses.error:
+            pass
+
+
+def draw_document(
+    stdscr,
+    doc,
+    top,
+    left,
+    height,
+    width,
+    python_mode,
+):
+    gutter = max(4, len(str(len(doc.lines))) + 2)
+
+    for sy in range(height):
+        n = top + sy
+
+        if n >= len(doc.lines):
             break
-        chunk = visible_line[accumulated_len:accumulated_len + t_len]
-        safe_addstr(stdscr, y, curr_x, chunk, t_attr)
-        curr_x += len(chunk)
-        accumulated_len += t_len
 
-def search_prompt(stdscr, h, w):
-    curses.echo()
-    curses.curs_set(1)
-    prompt = "Find text: "
-    stdscr.attron(curses.color_pair(1))
-    stdscr.move(h - 1, 0)
-    stdscr.clrtoeol()
-    safe_addstr(stdscr, h - 1, 0, prompt, curses.color_pair(1))
-    stdscr.refresh()
+        safe_addstr(
+            stdscr,
+            sy + 1,
+            0,
+            f"{n + 1:>{gutter - 1}} ",
+            curses.color_pair(2),
+        )
+
+        line = display_safe(
+            expand_tabs(doc.lines[n])
+        )
+
+        col = 0
+        visible = []
+        positions = []
+
+        for ch in line:
+            cw = max(0, char_width(ch))
+            positions.append((col, col + cw))
+            col += cw
+
+        for ch, (a, b) in zip(line, positions):
+            if b > left and a < left + max(0, width - gutter):
+                visible.append(ch)
+
+        safe_addstr(
+            stdscr,
+            sy + 1,
+            gutter,
+            "".join(visible),
+        )
+
+        if python_mode:
+            for start, end, attr in syntax_runs(doc.lines[n]):
+                pre = visual_column(doc.lines[n][:start])
+                finish = visual_column(doc.lines[n][:end])
+
+                if pre >= left and pre < left + width - gutter:
+                    safe_addstr(
+                        stdscr,
+                        sy + 1,
+                        gutter + pre - left,
+                        display_safe(
+                            expand_tabs(
+                                doc.lines[n][start:end]
+                            )
+                        ),
+                        attr,
+                    )
+
+
+def find_next(doc, query, start_y, start_x):
+    if not query:
+        return None
+
+    needle = query.casefold()
+
+    for off in range(len(doc.lines)):
+        y = (start_y + off) % len(doc.lines)
+        line = doc.lines[y].casefold()
+
+        begin = start_x + 1 if off == 0 else 0
+
+        pos = line.find(needle, begin)
+
+        if pos >= 0:
+            return y, pos
+
+    return None
+
+
+def prompt(stdscr, label, initial=""):
+    """Resize-safe editable prompt. Esc cancels."""
+    value = list(initial)
+    cursor = len(value)
+
+    while True:
+        h, w = stdscr.getmaxyx()
+
+        stdscr.move(max(0, h - 1), 0)
+
+        safe_addstr(
+            stdscr,
+            h - 1,
+            0,
+            " " * max(0, w - 1),
+            curses.color_pair(1),
+        )
+
+        shown = label + "".join(value)
+
+        safe_addstr(
+            stdscr,
+            h - 1,
+            0,
+            shown[max(0, len(shown) - max(1, w - 1)):],
+            curses.color_pair(1),
+        )
+
+        try:
+            cx = min(
+                max(0, w - 1),
+                len(label) + cursor,
+            )
+
+            stdscr.move(max(0, h - 1), cx)
+            stdscr.refresh()
+
+            key = stdscr.get_wch()
+
+        except curses.error:
+            continue
+
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            return "".join(value)
+
+        if key == "\x1b":
+            return None
+
+        if key == curses.KEY_LEFT:
+            cursor = max(0, cursor - 1)
+
+        elif key == curses.KEY_RIGHT:
+            cursor = min(len(value), cursor + 1)
+
+        elif key == curses.KEY_HOME:
+            cursor = 0
+
+        elif key == curses.KEY_END:
+            cursor = len(value)
+
+        elif key in (
+            curses.KEY_BACKSPACE,
+            "\x7f",
+            "\x08",
+        ):
+            if cursor:
+                cursor -= 1
+                value.pop(cursor)
+
+        elif isinstance(key, str) and key.isprintable():
+            value.insert(cursor, key)
+            cursor += 1
+
+
+def recovery_path(path):
+    key = hashlib.sha256(
+        os.path.abspath(path).encode()
+    ).hexdigest()[:20]
+
+    return os.path.join(
+        os.path.expanduser("~"),
+        ".vip-recovery-" + key,
+    )
+
+
+def write_recovery(doc):
+    if not doc.modified:
+        return
+
+    target = recovery_path(doc.path)
+    tmp = target + ".tmp"
+
     try:
-        search_bytes = stdscr.getstr(h - 1, len(prompt), 60)
-        search_str = search_bytes.decode('utf-8', errors='ignore')
-    except:
-        search_str = ""
-    curses.noecho()
-    return search_str
+        payload = doc.serialized()
 
-def push_history(history_stack, buffer_obj):
-    history_stack.append(copy.deepcopy(buffer_obj.lines))
-    if len(history_stack) > 100:
-        history_stack.pop(0)
+        with open(tmp, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
 
-def editor(stdscr, original_path):
+        os.replace(tmp, target)
+
+    except OSError:
+        pass
+
+
+def clear_recovery(path):
+    try:
+        os.unlink(recovery_path(path))
+    except OSError:
+        pass
+
+
+def confirm(stdscr, message):
+    h, w = stdscr.getmaxyx()
+
+    safe_addstr(
+        stdscr,
+        h - 1,
+        0,
+        message[:max(0, w - 1)],
+        curses.color_pair(7),
+    )
+
+    stdscr.refresh()
+
+    try:
+        key = stdscr.get_wch()
+    except curses.error:
+        return False
+
+    return isinstance(key, str) and key.lower() == "y"
+
+
+def editor(stdscr, path):
     curses.raw()
-    curses.start_color()
-    curses.use_default_colors()
-    
-    curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)
-    curses.init_pair(2, curses.COLOR_GREEN, -1)
-    curses.init_pair(3, curses.COLOR_MAGENTA, -1)
-    curses.init_pair(4, curses.COLOR_YELLOW, -1)
-    curses.init_pair(5, curses.COLOR_BLUE, -1)
-    curses.init_pair(6, curses.COLOR_RED, -1)
-    
-    curses.curs_set(1)
+    curses.noecho()
     stdscr.keypad(True)
+    stdscr.timeout(250)
 
-    original_name = os.path.basename(original_path)
-    is_python = original_path.lower().endswith('.py')
-    
-    write_buffer = Buffer.from_file(original_path)
-    insert_buffer = Buffer.from_file(original_path)
+    try:
+        os.write(1, b"\x1b[?2004h")
+    except OSError:
+        pass
 
-    mode = "WRITE"
-    active = write_buffer
-    
-    history = []
-    push_history(history, active)
+    try:
+        curses.curs_set(1)
+    except curses.error:
+        pass
 
-    gutter_width = 6
+    if curses.has_colors():
+        curses.start_color()
+
+        try:
+            curses.use_default_colors()
+
+            for i, fg, bg in [
+                (1, curses.COLOR_BLACK, curses.COLOR_CYAN),
+                (2, curses.COLOR_GREEN, -1),
+                (3, curses.COLOR_MAGENTA, -1),
+                (4, curses.COLOR_YELLOW, -1),
+                (5, curses.COLOR_BLUE, -1),
+                (6, curses.COLOR_RED, -1),
+                (7, curses.COLOR_WHITE, curses.COLOR_RED),
+                (8, curses.COLOR_WHITE, curses.COLOR_BLUE),
+            ]:
+                curses.init_pair(i, fg, bg)
+
+        except curses.error:
+            pass
+
+    doc = Document.load(path)
+    rp = recovery_path(path)
+
+    if os.path.exists(rp):
+        if confirm(stdscr, "Recovery file exists. Recover it? (y/N) "):
+            try:
+                recovered = Document.load(rp)
+
+                doc.lines = recovered.lines
+                doc.seps = recovered.seps
+                doc.final_newline = recovered.final_newline
+                doc.modified = True
+
+            except EditorError:
+                pass
+
+    hist = History(doc.snapshot())
+
+    status = "Ready"
+    error = False
+
+    top = left = 0
+    preferred_col = None
+    query = ""
+    last_auto = time.monotonic()
+
+    python_mode = path.lower().endswith(".py")
 
     while True:
         stdscr.erase()
+
         h, w = stdscr.getmaxyx()
 
-        if h < 3 or w < 30:
-            safe_addstr(stdscr, 0, 0, "Terminal too small.")
+        if h < MIN_HEIGHT or w < MIN_WIDTH:
+            safe_addstr(
+                stdscr,
+                0,
+                0,
+                "Terminal too small — resize to continue.",
+                curses.color_pair(7),
+            )
+
             stdscr.refresh()
+
+            key = stdscr.get_wch()
+
+            if key == "\x11" and (
+                not doc.modified
+                or confirm(stdscr, "Unsaved changes. Quit? (y/N) ")
+            ):
+                if doc.modified:
+                    clear_recovery(path)
+                return
+
             continue
 
-        pos_str = f" Ln {active.cy + 1}, Col {active.cx + 1} "
-        base_header = f" VIP Editor 1.0.1 | File: {original_name} | Mode: {mode} "
-        space_count = max(1, w - len(base_header) - len(pos_str))
-        header = base_header + (" " * space_count) + pos_str
-        safe_addstr(stdscr, 0, 0, header, curses.color_pair(1))
+        gutter = max(4, len(str(len(doc.lines))) + 2)
 
-        visible_height = h - 2
-        visible_width = w - gutter_width
-        active.adjust_scroll(visible_height, visible_width)
+        vh = h - 2
+        vw = max(1, w - gutter)
 
-        for i in range(visible_height):
-            idx = active.scroll + i
-            if idx >= len(active.lines):
-                break
-            
-            line_num_str = f"{idx + 1:>{gutter_width - 2}}  "
-            safe_addstr(stdscr, i + 1, 0, line_num_str, curses.color_pair(2))
-            
-            line = active.lines[idx]
-            draw_highlighted_line(stdscr, i + 1, gutter_width, line, active.hscroll, visible_width, is_python)
+        doc.clamp()
 
-        menu_space = max(0, w - len(MENU))
-        full_menu = MENU + (" " * menu_space)
-        safe_addstr(stdscr, h - 1, 0, full_menu, curses.color_pair(1))
+        if doc.y < top:
+            top = doc.y
+        elif doc.y >= top + vh:
+            top = doc.y - vh + 1
 
-        cy = active.cy - active.scroll + 1
-        cx = active.cx - active.hscroll + gutter_width
+        cv = visual_column(
+            doc.lines[doc.y][:doc.x]
+        )
 
-        if 1 <= cy < h - 1 and gutter_width <= cx < w:
+        if cv < left:
+            left = cv
+        elif cv >= left + vw:
+            left = cv - vw + 1
+
+        line_width = visual_column(
+            doc.lines[doc.y]
+        )
+
+        if line_width <= vw:
+            left = 0
+
+        title = (
+            f" VIP {VERSION} | "
+            f"{'*' if doc.modified else ' '} "
+            f"{os.path.basename(path)} "
+        )
+
+        pos = f"Ln {doc.y + 1}, Col {doc.x + 1} "
+
+        safe_addstr(
+            stdscr,
+            0,
+            0,
+            (
+                title
+                + " " * max(1, w - len(title) - len(pos))
+                + pos
+            )[:w],
+            curses.color_pair(1),
+        )
+
+        draw_document(
+            stdscr,
+            doc,
+            top,
+            left,
+            vh,
+            w,
+            python_mode,
+        )
+
+        safe_addstr(
+            stdscr,
+            h - 1,
+            0,
+            (status or MENU)[:w].ljust(w),
+            curses.color_pair(
+                7 if error else (8 if status else 1)
+            ),
+        )
+
+        cx = gutter + cv - left
+        cy = doc.y - top + 1
+
+        if 1 <= cy < h - 1 and gutter <= cx < w:
             try:
                 stdscr.move(cy, cx)
-            except:
+            except curses.error:
                 pass
 
         stdscr.refresh()
-        key = stdscr.getch()
 
-        if key == 23:
-            mode = "WRITE"
-            active = write_buffer
+        if (
+            doc.modified
+            and time.monotonic() - last_auto >= AUTOSAVE_SECONDS
+        ):
+            write_recovery(doc)
+            last_auto = time.monotonic()
 
-        elif key == 5:
-            mode = "INSERT"
-            insert_buffer = Buffer(
-                path=write_buffer.path,
-                lines=copy.deepcopy(write_buffer.lines),
-                cx=write_buffer.cx,
-                cy=write_buffer.cy,
-                scroll=write_buffer.scroll,
-                hscroll=write_buffer.hscroll
-            )
-            active = insert_buffer
+        try:
+            key = stdscr.get_wch()
+        except curses.error:
+            continue
 
-        elif key == 17:
-            break
+        status = ""
+        error = False
+        changed = False
 
-        elif key == 2:
-            if mode == "INSERT":
-                save_chunked(original_path, insert_buffer)
-                break
+        if key == "\x1b":
+            # Recognize bracketed paste sequences.
+            seq = ""
+            stdscr.timeout(35)
 
-        elif key == 25:
-            if mode == "INSERT":
-                write_buffer = Buffer(
-                    path=insert_buffer.path,
-                    lines=copy.deepcopy(insert_buffer.lines),
-                    cx=insert_buffer.cx,
-                    cy=insert_buffer.cy,
-                    scroll=insert_buffer.scroll,
-                    hscroll=insert_buffer.hscroll
-                )
-                active = write_buffer
-                mode = "WRITE"
-                push_history(history, active)
+            try:
+                for _ in range(5):
+                    part = stdscr.get_wch()
 
-        elif key == 24:
-            save_chunked(original_path, write_buffer)
-            break
-
-        elif key == 20:
-            active = write_buffer
-            mode = "WRITE"
-
-        elif key == 7:
-            if mode == "INSERT":
-                save_chunked(original_path, insert_buffer)
-            else:
-                save_chunked(original_path, write_buffer)
-            break
-
-        elif key == 6:
-            query = search_prompt(stdscr, h, w)
-            if query:
-                found = False
-                start_row = active.cy
-                start_col = active.cx + 1
-                
-                for r in range(start_row, len(active.lines)):
-                    line = active.lines[r]
-                    c = line.find(query, start_col if r == start_row else 0)
-                    if c != -1:
-                        active.cy = r
-                        active.cx = c
-                        found = True
+                    if not isinstance(part, str):
                         break
-                
-                if not found:
-                    for r in range(0, start_row + 1):
-                        line = active.lines[r]
-                        limit = start_col if r == start_row else len(line)
-                        c = line.find(query, 0)
-                        if c != -1 and c < limit:
-                            active.cy = r
-                            active.cx = c
-                            break
 
-        elif key == 26:
-            if len(history) > 1:
-                history.pop()
-                active.lines = copy.deepcopy(history[-1])
-                active.cy = min(active.cy, len(active.lines) - 1)
-                active.cx = min(active.cx, len(active.lines[active.cy]))
+                    seq += part
 
-        elif key in (curses.KEY_BACKSPACE, 127, 8):
-            active.backspace()
-            if mode != "INSERT":
-                push_history(history, active)
+                    if seq.endswith("[200~"):
+                        break
 
-        elif key in (10, 13):
-            active.newline()
-            if mode != "INSERT":
-                push_history(history, active)
+            except curses.error:
+                pass
 
-        elif key == curses.KEY_LEFT:
-            active.left()
+            if seq.endswith("[200~"):
+                paste = []
+                tail = ""
+
+                stdscr.timeout(-1)
+
+                while True:
+                    try:
+                        ch = stdscr.get_wch()
+                    except curses.error:
+                        break
+
+                    if not isinstance(ch, str):
+                        continue
+
+                    tail += ch
+
+                    if tail.endswith("\x1b[201~"):
+                        tail = tail[:-6]
+                        paste.append(tail)
+                        break
+
+                    if len(tail) > 6:
+                        paste.append(tail[:-6])
+                        tail = tail[-6:]
+
+                if tail:
+                    paste.append(tail)
+
+                changed = doc.insert("".join(paste))
+
+                stdscr.timeout(250)
+
+                if changed:
+                    hist.record(doc.snapshot())
+                    write_recovery(doc)
+                    last_auto = time.monotonic()
+
+                continue
+
+            stdscr.timeout(250)
+            continue
+
+        if key == "\x11":
+            if not doc.modified:
+                clear_recovery(path)
+                return
+
+            if confirm(
+                stdscr,
+                "Unsaved changes. Quit without saving? (y/N) ",
+            ):
+                clear_recovery(path)
+                return
+
+            continue
+
+        if key == "\x13":
+            try:
+                doc.save()
+                clear_recovery(path)
+                status = "Saved"
+
+            except EditorError as exc:
+                status = str(exc)
+                error = True
+
+            continue
+
+        if key == "\x06":
+            found = prompt(stdscr, "Find: ", query)
+
+            if found is not None:
+                query = found
+
+                match = find_next(
+                    doc,
+                    query,
+                    doc.y,
+                    doc.x,
+                )
+
+                if match:
+                    doc.y, doc.x = match
+                    preferred_col = None
+                    status = f"Found: {query}"
+
+                elif query:
+                    status = f"Not found: {query}"
+                    error = True
+
+            continue
+
+        if key == "\x1a":
+            state = hist.undo(doc.snapshot())
+
+            if state:
+                doc.restore(state)
+                status = "Undo"
+            else:
+                status = "Nothing to undo"
+                error = True
+
+            continue
+
+        if key == "\x12":
+            state = hist.redo(doc.snapshot())
+
+            if state:
+                doc.restore(state)
+                status = "Redo"
+            else:
+                status = "Nothing to redo"
+                error = True
+
+            continue
+
+        if key == curses.KEY_LEFT:
+            doc.move(dx=-1)
+            preferred_col = None
 
         elif key == curses.KEY_RIGHT:
-            active.right()
+            doc.move(dx=1)
+            preferred_col = None
 
-        elif key == curses.KEY_UP:
-            active.up()
+        elif key in (curses.KEY_UP, curses.KEY_DOWN):
+            if preferred_col is None:
+                preferred_col = doc.x
 
-        elif key == curses.KEY_DOWN:
-            active.down()
+            doc.move(
+                dy=-1 if key == curses.KEY_UP else 1,
+                preferred_col=preferred_col,
+            )
 
         elif key == curses.KEY_HOME:
-            active.home()
+            doc.x = 0
+            preferred_col = None
 
         elif key == curses.KEY_END:
-            active.end()
+            doc.x = len(doc.lines[doc.y])
+            preferred_col = None
 
-        elif 32 <= key <= 126:
-            active.insert(chr(key))
-            if mode != "INSERT":
-                push_history(history, active)
+        elif key == curses.KEY_PPAGE:
+            doc.move(dy=-(h - 2))
+            preferred_col = None
 
-def boot():
-    print("========================================")
-    print("          Welcome to VIP Editor         ")
-    print("========================================")
+        elif key == curses.KEY_NPAGE:
+            doc.move(dy=h - 2)
+            preferred_col = None
 
-    path_input = input("File to Create/Edit:\n")
-    full_path = resolve_path(path_input)
+        elif key in (
+            curses.KEY_BACKSPACE,
+            "\x08",
+            "\x7f",
+        ):
+            changed = doc.backspace()
 
-    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        elif key == curses.KEY_DC:
+            changed = doc.delete()
 
-    if not os.path.exists(full_path):
-        with open(full_path, "w", encoding="utf-8") as f:
-            pass
+        elif key in ("\n", "\r", curses.KEY_ENTER):
+            doc.insert_newline()
+            changed = True
 
-    curses.wrapper(editor, full_path)
+        elif key == "\t":
+            changed = doc.insert("\t")
+
+        elif isinstance(key, str) and key.isprintable():
+            changed = doc.insert(key)
+
+        if changed:
+            hist.record(doc.snapshot())
+            write_recovery(doc)
+            last_auto = time.monotonic()
+            preferred_col = None
+
+
+def main(argv=None):
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        for candidate in ("C.UTF-8", "en_US.UTF-8"):
+            try:
+                locale.setlocale(locale.LC_ALL, candidate)
+                break
+            except locale.Error:
+                continue
+
+    parser = argparse.ArgumentParser(
+        prog="VIP.py",
+        description="VIP terminal text editor",
+    )
+
+    parser.add_argument(
+        "file",
+        nargs="?",
+        help="file to edit",
+    )
+
+    args = parser.parse_args(argv)
+
+    path = args.file
+
+    if path is None:
+        print(f"VIP Editor {VERSION}")
+
+        try:
+            path = input("File to create/edit: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 1
+
+    if not path:
+        return 1
+
+    path = os.path.abspath(
+        os.path.expanduser(path)
+    )
+
+    if os.path.isdir(path):
+        print(
+            f"VIP: '{path}' is a directory",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not os.path.exists(path):
+        parent = os.path.dirname(path)
+
+        if not os.path.isdir(parent):
+            print(
+                f"VIP: parent directory does not exist: {parent}",
+                file=sys.stderr,
+            )
+            return 1
+
+    try:
+        curses.wrapper(editor, path)
+        return 0
+
+    except (EditorError, OSError, curses.error) as exc:
+        print(f"VIP: {exc}", file=sys.stderr)
+        return 1
+
+    except KeyboardInterrupt:
+        print(
+            "\nVIP: interrupted; recovery file retained.",
+            file=sys.stderr,
+        )
+        return 130
+
 
 if __name__ == "__main__":
-    boot()
+    raise SystemExit(main())
